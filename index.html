@@ -837,21 +837,209 @@ typeof e.draft=="boolean"&&Array.isArray(e.deck)&&e.deck.length===20&&e.deck.eve
 current;return e.phase!=="aim"||!Ht(t,0,z.length-1)||!n.stock[t]||!Ht(a,1,100)||typeof i!="number"||(z[t].direct?!Ht(i*4,-340,360):!Ht(i,0,180))?!1:(e.equip(n,t),n.angle=i,n.power=a,!0)}function ma(e,t){return!Array.isArray(t)||t.length!==5||!Ht(t[0],-1,1)||!Ht(t[4],0,1960)||t[0]&&(!e.canMove(t[0])||t[4])||!pa(e,t[1],t[2],t[3])?!1:t[0]?e.move(t[0]):e.fire()}
 function gi(e){return e.phase==="aim"||e.phase==="end"}function Vn(e){const t=e.tanks.flatMap(i=>[i.points,i.shots,i.moves,Math.round(i.x*100),Math.round(i.y*100),+!!i.guard,+!!i.frozen]);for(let i=-48;i<=48;i+=1.5)t.push(Math.round(e.field.height(i)*100));return t.concat([e.turn,e.round,e.wind,e.field.bores.length]).reduce((i,a)=>Math.imul(i^a,16777619),2166136261)>>>
 0}function Bn(e,t){for(const i of t){if(!ma(e,i))throw Error("Invalid replay");let a=0;for(;!gi(e)&&a<2160;){if(i[4]&&a===i[4]&&!e.volley.special.release())throw Error("Release mismatch");e.update(1/120),a++}if(!gi(e)||i[4]>=a)throw Error("Invalid replay length")}}function ga(){try{const e=JSON.parse(sessionStorage.getItem(Ri));if(e&&Pi(e.pin)&&typeof e.host==
-"boolean"&&/^[a-f0-9]{32}$/.test(e.key)&&Date.now()-e.ts<36e5&&(!e.game||Ue(e.game)))return e}catch{}return null}function Ki(){try{sessionStorage.removeItem(Ri)}catch{}}class Fn{constructor(t,i,a){this.host=t,this.pin=i,this.key=a?.key||Gi(),this.other=a?.other||null,this.game=a?.game||null,this.draft=a?.draft??!!$e,this.state="link",this.status="Connecting \
+"boolean"&&/^[a-f0-9]{32}$/.test(e.key)&&Date.now()-e.ts<36e5&&(!e.game||Ue(e.game)))return e}catch{}return null}function Ki(){try{sessionStorage.removeItem(Ri)}catch{}}
+// PeerJS still handles room codes and direct WebRTC. Its bundled TURN servers
+// have shut down, so race a WebSocket relay if a direct handshake stalls.
+// The host chooses one path. The guest waits for sync on that same path.
+class DuelLink {
+  constructor(direct, host, events) {
+    this.direct = direct;
+    this.host = host;
+    this.events = events;
+    this.secret = direct.metadata.relay;
+    this.outgoing = this.incoming = Promise.resolve();
+    this.sent = this.received = 0;
+    this.timeout = setTimeout(() => this.fail(), 18000);
+    this.fallback = setTimeout(() => this.tryRelay(), 3200);
+    direct.on("open", () => { if (host) this.select(direct); });
+    direct.on("data", data => this.deliver(direct, data));
+    const dropped = () => {
+      if (this.closed || this.route && this.route !== direct) return;
+      this.directFailed = true;
+      if (this.route || this.relayFailed) this.fail();
+      else this.tryRelay();
+    };
+    direct.on("error", dropped);
+    direct.on("close", dropped);
+  }
+
+  get open() { return !!this.route && !this.closed; }
+  get relayed() { return this.open && this.route === this.socket; }
+
+  select(route) {
+    if (this.closed || this.route) return;
+    this.route = route;
+    this.clearTimers();
+    if (route === this.direct) this.socket?.close();
+    else this.direct.close();
+    if (this.host) this.events.open();
+  }
+
+  deliver(route, data) {
+    if (this.closed || !data || typeof data !== "object" || Array.isArray(data)) return;
+    if (!this.host && (data.k === "sync" || data.k === "full")) this.select(route);
+    if (route === this.route) this.events.data(data);
+  }
+
+  async tryRelay() {
+    if (this.closed || this.route || this.started) return;
+    this.started = true;
+    if (!crypto.subtle || typeof this.secret !== "string" || !/^[a-f0-9]{32}$/.test(this.secret)) {
+      this.relayDown();
+      return;
+    }
+    this.events.relay();
+    try {
+      // Each offer has its own random secret, separate from the rejoin key.
+      // Only the hash goes into the channel URL. Never use the room PIN here.
+      const bytes = Uint8Array.from(this.secret.match(/../g), hex => parseInt(hex, 16));
+      const hash = await crypto.subtle.digest("SHA-256", bytes);
+      const channel = Array.from(new Uint8Array(hash), x => x.toString(16).padStart(2, "0")).join("");
+      this.key = await crypto.subtle.importKey("raw", bytes, "AES-GCM", false, ["encrypt", "decrypt"]);
+      if (this.closed || this.route) return;
+      const socket = this.socket = new WebSocket("wss://router.metapage.io/tank-wars-" + channel);
+      socket.binaryType = "arraybuffer";
+      socket.onclose = () => this.relayDown();
+      socket.onopen = () => {
+        if (this.closed || this.route || this.host) return;
+        // The host might still be connecting. The router has no message history.
+        const hello = () => this.write({k:"hello"});
+        hello();
+        this.hello = setInterval(hello, 900);
+      };
+      socket.onmessage = ({data}) => {
+        if (!(data instanceof ArrayBuffer) || data.byteLength < 29 || data.byteLength > 32768) return;
+        // Web Crypto is async. Preserve wire order in both directions, especially
+        // for sync/start, consecutive draft picks, and weapon release commands.
+        this.incoming = this.incoming.then(() => this.read(data)).catch(() => this.relayDown());
+      };
+    } catch { this.relayDown(); }
+  }
+
+  async read(frame) {
+    if (this.closed || this.route === this.direct) return;
+    let plain;
+    try {
+      plain = await crypto.subtle.decrypt({name:"AES-GCM", iv:frame.slice(0,12)}, this.key, frame.slice(12));
+    } catch { return; }
+    if (this.closed || this.route === this.direct) return;
+    const [host, seq, data] = JSON.parse(new TextDecoder().decode(plain));
+    if (host !== !this.host || !Number.isSafeInteger(seq) || seq <= this.received) return;
+    // Initial greetings can be missed. A gap during play requires a resync.
+    if (this.received && seq !== this.received + 1) return this.fail();
+    this.received = seq;
+    if (this.host && data.k === "hello") this.select(this.socket);
+    else this.deliver(this.socket, data);
+  }
+
+  write(data) {
+    const plain = new TextEncoder().encode(JSON.stringify([this.host, ++this.sent, data]));
+    this.outgoing = this.outgoing.then(async () => {
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const encrypted = await crypto.subtle.encrypt({name:"AES-GCM", iv}, this.key, plain);
+      const frame = new Uint8Array(12 + encrypted.byteLength);
+      frame.set(iv);
+      frame.set(new Uint8Array(encrypted), 12);
+      if (this.socket.readyState === WebSocket.OPEN) this.socket.send(frame);
+      else this.relayDown();
+    }).catch(() => this.relayDown());
+  }
+
+  send(data) {
+    if (this.route === this.direct) this.direct.send(data);
+    else this.write(data);
+  }
+
+  relayDown() {
+    if (this.closed || this.route === this.direct) return;
+    this.relayFailed = true;
+    clearInterval(this.hello);
+    if (this.route || this.directFailed) this.fail();
+  }
+
+  clearTimers() {
+    clearTimeout(this.timeout);
+    clearTimeout(this.fallback);
+    clearInterval(this.hello);
+  }
+
+  fail() {
+    if (this.closed) return;
+    this.close();
+    this.events.lost();
+  }
+
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    this.clearTimers();
+    this.direct.close();
+    // Let a final encrypted leave/full message reach the socket first.
+    this.outgoing.then(() => this.socket?.close());
+  }
+}
+
+
+class Fn{constructor(t,i,a){this.host=t,this.pin=i,this.key=a?.key||Gi(),this.other=a?.other||null,this.game=a?.game||null,this.draft=a?.draft??!!$e,this.state="link",this.status="Connecting \
 to the room service…",this.active=!1,this.ready=!1,this.busy=null,this.stop=!1,this.seat=t?0:1,this.hadLink=!!a,this.attempts=0,this.sentAt=0,this.again=[!1,!1],this.watch=setInterval(()=>this.pump(),400)}save(){if(this.ready)try{sessionStorage.setItem(Ri,JSON.stringify({ts:Date.now(),host:this.host,key:this.key,other:this.other,pin:this.pin,draft:this.draft,
-game:this.game}))}catch{}}screen(t,i){this.stop||(this.state=t,this.status=i,Ni())}send(t,i={}){if(!this.conn?.open||this.stop)return!1;try{return this.conn.send({k:t,...i}),!0}catch{return this.lost(),!1}}closePeer(){const t=this.peer,i=this.conn;this.conn=null,this.peer=null;try{i?.close()}catch{}try{t?.destroy()}catch{}}leave(t=!0){t&&this.send("leave"),this.
+game:this.game}))}catch{}}screen(t,i){this.stop||(this.state=t,this.status=i,Ni())}send(t,i={}){if(!this.conn?.open||this.stop)return!1;try{return this.conn.send({k:t,...i}),!0}catch{return this.lost(),!1}}closePeer(){this.rejection?.close(),this.rejection=null;const t=this.peer,i=this.conn;this.conn=null,this.peer=null;try{i?.close()}catch{}try{t?.destroy()}catch{}}leave(t=!0){t&&this.send("leave"),this.
 stop=!0,clearTimeout(this.retry),clearInterval(this.watch),clearTimeout(this.deadline),this.closePeer(),Ki()}fail(t){this.stop||(this.ready=!1,this.closePeer(),clearTimeout(this.deadline),clearTimeout(this.retry),this.screen("failed",t))}lost(){if(!(this.stop||this.state==="failed"||this.state==="left")){if(this.ready=!1,this.busy=null,Ut="",Zt(),this.closePeer(),
 clearTimeout(this.deadline),clearTimeout(this.retry),this.attempts>=6)return this.fail("Could not reconnect. Keep both tabs open and try again.");this.screen("link","Connection interrupted. Reconnecting…"),this.retry=setTimeout(()=>this.connect(),this.host?900:1900)}}connect(){if(this.stop)return;if(clearTimeout(this.retry),clearTimeout(this.deadline),this.
 closePeer(),this.ready=!1,this.attempts++,this.screen("link",this.hadLink?"Restoring your room…":this.host?"Creating room…":"Finding your opponent…"),!window.Peer||!window.RTCPeerConnection)return this.fail("Online play needs WebRTC. Open the game in a current browser.");const t=$i+(this.host?this.pin:"g-"+Gi());let i;try{i=this.peer=new Peer(t,{debug:0,
-secure:!0})}catch{return this.fail("This browser could not start an online match.")}const a=()=>!this.stop&&this.peer===i;this.deadline=setTimeout(()=>{if(!(!a()||this.ready)){if(this.hadLink&&this.attempts<4)return this.lost();this.fail("Connection timed out. Check the code and try another network if WebRTC is blocked.")}},23e3),i.on("open",()=>{if(a()){if(this.
-host)clearTimeout(this.deadline),this.ready||this.screen("wait",this.hadLink?"Waiting for your opponent to reconnect…":"Waiting for player 2…");else if(!this.conn){const n=i.connect($i+this.pin,{reliable:!0,serialization:"json",metadata:{v:Oe,key:this.key}});n?this.bind(n):this.lost()}}}),i.on("connection",n=>{if(!a()||!this.host||n.metadata?.v!==Oe||typeof n.
-metadata?.key!="string"||!/^[0-9a-f]{32}$/.test(n.metadata.key)){n.close();return}if(this.conn||this.other&&this.other!==n.metadata.key){n.on("open",()=>{n.send({k:"full"}),setTimeout(()=>n.close(),400)});return}this.bind(n)}),i.on("error",n=>{if(!(!a()||this.ready)){if(n.type==="unavailable-id"&&this.host&&!this.hadLink&&this.attempts<4){this.pin=da(),this.
+secure:true,config:{iceServers:[{urls:["stun:stun.l.google.com:19302","stun:stun.cloudflare.com:3478"]}]}})}catch{return this.fail("This browser could not start an online match.")}const a=()=>!this.stop&&this.peer===i;this.deadline=setTimeout(()=>{if(!(!a()||this.ready)){if(this.hadLink&&this.attempts<4)return this.lost();this.fail("The room service timed out. Check your connection and retry.")}},23e3),i.on("open",()=>{if(a()){if(this.
+host)clearTimeout(this.deadline),this.ready||this.screen("wait",this.hadLink?"Waiting for your opponent to reconnect…":"Waiting for player 2…");else if(!this.conn){const n=i.connect($i+this.pin,{reliable:!0,serialization:"json",metadata:{v:Oe,key:this.key,relay:Gi()}});n?this.bind(n):this.lost()}}}),i.on("connection",n=>{if(!a()||!this.host||n.metadata?.v!==Oe||typeof n.
+metadata?.key!="string"||!/^[0-9a-f]{32}$/.test(n.metadata.key)){n.close();return}
+// A returning guest may still have a stale relay socket on our end.
+if (this.other && this.other !== n.metadata.key ||
+    this.conn && this.conn.direct.metadata.key !== n.metadata.key) {
+  this.rejectGuest(n);
+  return;
+}
+if (this.conn) {
+  this.conn.close();
+  this.ready = false;
+  this.busy = null;
+}
+this.bind(n)}),i.on("error",n=>{if(!(!a()||this.ready)){if(n.type==="unavailable-id"&&this.host&&!this.hadLink&&this.attempts<4){this.pin=da(),this.
 connect();return}if(this.hadLink&&this.attempts<5)return this.lost();this.fail(n.type==="peer-unavailable"?"Room not found. Check the six digits and ask the host to keep the room open.":n.type==="unavailable-id"?"This room is still open in another tab. Close it or try again shortly.":"Could not connect to the room service. Check your network and retry.")}}),
-i.on("disconnected",()=>{if(a()){if(!this.ready){this.lost();return}setTimeout(()=>{if(a()&&i.disconnected&&!i.destroyed)try{i.reconnect()}catch{}},2400)}}),i.on("close",()=>{a()&&!this.ready&&this.lost()})}bind(t){this.conn=t;const i=()=>this.conn===t&&!this.stop,a=setTimeout(()=>{i()&&!this.ready&&this.lost()},2e4);t.on("open",()=>{i()&&this.host&&(this.other=
-t.metadata.key,this.connected(),this.send("sync",{v:Oe,draft:this.draft,game:this.game}),this.restore())}),t.on("data",n=>{if(!(!i()||!n||typeof n!="object"||Array.isArray(n))){this.lastRx=Date.now();try{this.receive(n)}catch{this.fail("Room data did not match. Reconnect to return to the last completed turn.")}this.ready&&clearTimeout(a)}}),t.on("close",()=>{
-clearTimeout(a),i()&&this.lost()}),t.on("error",()=>{i()&&this.lost()})}connected(){clearTimeout(this.deadline),this.attempts=0,this.ready=this.hadLink=!0,this.lastRx=this.lastPing=Date.now(),this.busy=null,this.again=[!1,!1],this.save()}pump(){if(this.stop||!this.ready)return;const t=Date.now();if(t-this.lastRx>45e3&&t-this.lastPing<15e3)return this.lost();
+i.on("disconnected",()=>{if(a()){if(!this.ready){this.lost();return}setTimeout(()=>{if(a()&&i.disconnected&&!i.destroyed)try{i.reconnect()}catch{}},2400)}}),i.on("close",()=>{a()&&!this.ready&&this.lost()})}
+rejectGuest(direct) {
+  // A third player may also be on a restrictive network.
+  this.rejection?.close();
+  const link = this.rejection = new DuelLink(direct, true, {
+    open() { link.send({k:"full"}); setTimeout(() => link.close(), 400); },
+    data() {}, lost() {}, relay() {}
+  });
+}
+bind(direct) {
+  const link = this.conn = new DuelLink(direct, this.host, {
+    relay: () => this.screen(this.host && !this.hadLink ? "wait" : "link", "Trying an encrypted relay…"),
+    open: () => {
+      this.other = direct.metadata.key;
+      this.connected();
+      this.send("sync", {v:Oe, draft:this.draft, game:this.game});
+      this.restore();
+    },
+    data: message => {
+      this.lastRx = Date.now();
+      try { this.receive(message); }
+      catch { this.fail("Room data did not match. Reconnect to return to the last completed turn."); }
+    },
+    lost: () => {
+      if (this.stop || this.conn !== link) return;
+      if (this.ready || this.hadLink) return this.lost();
+      this.conn = null;
+      // Keep the host registered under the code they already shared.
+      if (this.host) this.screen("wait", "Could not connect. Ask your friend to retry with this code.");
+      else this.fail("Could not reach the host. Keep both tabs open, refresh the game on both devices and try again.");
+    }
+  });
+}
+connected(){clearTimeout(this.deadline),this.attempts=0,this.ready=this.hadLink=!0,this.lastRx=this.lastPing=Date.now(),this.busy=null,this.again=[!1,!1],this.save()}pump(){if(this.stop||!this.ready)return;const t=Date.now();
+// A relay socket stays open when only the other player disconnects.
+if(t-this.lastRx>(this.conn.relayed?20000:45000)&&t-this.lastPing<15000)return this.lost();
 if(t-this.lastPing>=4e3&&(this.send("ping"),this.lastPing=t),this.active&&this.busy&&document.hidden)for(let i=0;i<240&&this.busy&&!this.busy.done&&this.step();i++);}start(){if(!this.host||!this.ready)return;const t=this.game?this.game.series+1:0;this.game={...Bi(),series:t,draft:this.draft,deck:this.draft?ra():oa().flat(),picks:[],log:[]},this.send("start",
-{game:this.game}),this.restore()}restore(){const t=this.game;if(this.busy=null,this.again=[!1,!1],clearTimeout(ne),!t){this.screen("ready",this.host?"Both players connected":"Connected. Waiting for the host to start…");return}if(!Ue(t))throw Error("Invalid match");this.seat=(this.host?0:1)^t.series%2,this.active=!0,this.state="game",Ut="",this.save(),ai(),
+{game:this.game}),this.restore()}restore(){const t=this.game;if(this.busy=null,this.again=[!1,!1],clearTimeout(ne),!t){this.screen("ready",this.host?(this.conn.relayed?"Both players connected via relay":"Both players connected"):"Connected. Waiting for the host to start…");return}if(!Ue(t))throw Error("Invalid match");this.seat=(this.host?0:1)^t.series%2,this.active=!0,this.state="game",Ut="",this.save(),ai(),
 cancelAnimationFrame(Ee),Bt=!1,Zt(),xe=null,C("launch").hidden=!0,C("game").hidden=!1,Di(),ut=0,t.draft&&t.picks.length<20?(qe({mode:1,kit:Li,online:!0,seed:t.seed,map:t.map,climate:t.climate,loadout:3}),ze=t.deck.slice(),mt=ze.filter(i=>!t.picks.includes(i)),Pt=_i(t).kits,Nt=b.opts,Ot=-1,zt=null,Vt(),$t(0),zi()):(qe(_i(t)),b.emit=()=>{},Bn(b,t.log),b.emit=ya,
 Vt(),$t(0),b.phase==="end"?Qe():qt(b.field.name+"  ·  "+(b.turn===this.seat?"Your shot":"Opponent’s shot"),1.7)),ke=performance.now(),ge=0,Ee=requestAnimationFrame(ji)}pick(t,i){const a=this.game;!this.ready||!a?.draft||a.picks.length>=20||!mt.includes(t)||a.picks.length%2===this.seat!==i||(i&&this.send("pick",{s:a.series,i:a.picks.length,id:t}),a.picks.push(
 t),this.save(),Pt[a.picks.length%2?0:1].push(t),mt.splice(mt.indexOf(t),1),Ot=t,ti())}aim(){if(!this.active||!Et()||b.phase!=="aim"||ct)return;const t=b.current,i=performance.now(),a=[t.wep,t.angle,t.power].join();this.aimKey===a||i-this.sentAt<70||(this.aimKey=a,this.sentAt=i,this.send("aim",{s:this.game.series,i:this.game.log.length,w:t.wep,a:t.angle,p:t.power}))}order(t){
@@ -978,11 +1166,10 @@ Box="0 0 34 28" fill="none" stroke="currentColor" stroke-width="2.3"><circle cx=
 amLink"><div>'+Me(0)+"<b>"+(I.host?"You":"Host")+'</b></div><section><small>Room code</small><strong id="digits">'+s+"</strong><small>"+(I.draft?"Turn-by-turn draft":"Shuffled loadouts")+'</small></section><div class="'+(a?"vacant":"")+'">'+Me(1)+"<b>"+(a?"Open":I.host?"Rival":"You")+"</b></div></div>",a&&(f+='<div class="roomCopy">'+l("copy","Copy code")+l(
 "invite","Copy invite link","strike")+'</div><p id="copyStatus" aria-live="polite">Share the code or link and keep this tab open.</p>'),n&&I.host&&(f+=l("start",I.draft?"Begin draft":"Start battle","strike"))),o&&(f+=l("retry","Retry","strike")),f+=l("exit",i==="link"?"Cancel":o||i==="left"?"Back to menu":"Leave room","roomExit")):(e&&(!t||t===e.pin)&&(f+=l(
 "restore","Rejoin room "+Ge(e.pin),"rejoin")),f+='<div class="roomModes" role="group" aria-label="Loadout"><button data-room="shuffle" aria-pressed="'+!$e+'"><i>'+Qt("shuffle")+'</i>Shuffle</button><button data-room="draft" aria-pressed="'+!!$e+'"><i>'+Qt("stack")+"</i>Turn-by-turn draft</button></div>"+l("create","Create room","strike")+'<div class="divider\
-">or join a friend</div><form id="joinRoom"><input type="text" id="roomPin" aria-label="Six-digit room code" inputmode="numeric" placeholder="6-digit code" autocomplete="off" value="'+t+'"><button class="enterRoom" id="joinNow" '+(t?"":"disabled")+'>Join room</button></form><p class="roomFine">Play with someone you trust. Online matches use a peer-to-peer co\
-nnection.</p>'),ae.innerHTML='<div class="roomHead">'+h+'<div><small>Private match &nbsp; / &nbsp; 1 vs 1</small><h2 id="roomTitle">'+r+"</h2></div>"+(I?"":'<button data-room="exit" aria-label="Close">'+Qt("close")+"</button>")+"</div>"+f,ae.open||ae.showModal(),!I){const c=C("roomPin");c.oninput=()=>{c.value=(c.value.match(/#room=(\d{6})/)?.[1]||c.value.replace(
+">or join a friend</div><form id="joinRoom"><input type="text" id="roomPin" aria-label="Six-digit room code" inputmode="numeric" placeholder="6-digit code" autocomplete="off" value="'+t+'"><button class="enterRoom" id="joinNow" '+(t?"":"disabled")+'>Join room</button></form><p class="roomFine">Play with someone you trust. If a direct connection fails, the game tries an encrypted relay.</p>'),ae.innerHTML='<div class="roomHead">'+h+'<div><small>Private match &nbsp; / &nbsp; 1 vs 1</small><h2 id="roomTitle">'+r+"</h2></div>"+(I?"":'<button data-room="exit" aria-label="Close">'+Qt("close")+"</button>")+"</div>"+f,ae.open||ae.showModal(),!I){const c=C("roomPin");c.oninput=()=>{c.value=(c.value.match(/#room=(\d{6})/)?.[1]||c.value.replace(
 /\D/g,"")).slice(0,6),C("joinNow").disabled=!Pi(c.value)},C("joinRoom").onsubmit=u=>{u.preventDefault(),xi(!1,c.value)},t&&C("joinNow").focus()}}ae.addEventListener("click",async e=>{const t=e.target.closest("[data-room]");if(!t||t.disabled)return;const i=t.dataset.room;switch(i){case"shuffle":case"draft":$e=+(i==="draft"),Tt();for(const a of ae.querySelectorAll(
 ".roomModes button"))a.setAttribute("aria-pressed",a===t);break;case"restore":{const a=ga();a&&xi(a.host,a.pin,a);break}case"create":xi(!0,da());break;case"start":I?.state==="ready"&&I.start();break;case"retry":I.attempts=0,I.connect();break;case"exit":I?ei():ai();break;case"copy":case"invite":{const a=C("copyStatus"),n=/^https?:$/.test(location.protocol)?location.
-origin+location.pathname:"https://baansama.github.io/tank-wars/",o=i==="copy"?I.pin:n+"#room="+I.pin;try{await navigator.clipboard.writeText(o),a.textContent=i==="copy"?"Room code copied":"Invite link copied"}catch{a.textContent=o;const r=document.createRange();r.selectNodeContents(a),getSelection().removeAllRanges(),getSelection().addRange(r)}break}}});ae.addEventListener(
+origin+location.pathname:"https://baansama.github.io/tank-wars/",o=i==="copy"?I.pin:n+"?v=4#room="+I.pin;try{await navigator.clipboard.writeText(o),a.textContent=i==="copy"?"Room code copied":"Invite link copied"}catch{a.textContent=o;const r=document.createRange();r.selectNodeContents(a),getSelection().removeAllRanges(),getSelection().addRange(r)}break}}});ae.addEventListener(
 "cancel",e=>{e.preventDefault(),I||ai()});C("online").onclick=()=>{Tt(),Ni()};function ja(){Bt&&!I&&Fi()&&Ni()}window.addEventListener("hashchange",ja);ja();})();
 </script>
 </body></html>
